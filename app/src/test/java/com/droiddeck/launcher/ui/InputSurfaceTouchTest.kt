@@ -1,6 +1,9 @@
 package com.droiddeck.launcher.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -18,6 +21,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE, shadows = [JoyConPadTest.RecordingWriter::class])
@@ -31,7 +35,7 @@ class InputSurfaceTouchTest {
         override fun pointer(dx: Float, dy: Float) {}
         override fun scroll(steps: Int) {}
         override fun command(command: InputCommand) { events += command.name }
-        override fun command(command: InputCommand, role: InputRole) { events += "${command.name}:$role" }
+        override fun command(command: InputCommand, origin: InputCommandOrigin) { events += "${command.name}:$origin" }
         override fun requestMotion() {}
     })
     private lateinit var view: OnScreenControls
@@ -75,6 +79,59 @@ class InputSurfaceTouchTest {
         assertTrue(state().isDown(PadState.A))
         touch(MotionEvent.ACTION_UP, 1 to (800f to 240f))
         assertFalse(state().isDown(PadState.A))
+    }
+
+    @Test fun anOutsideHoldPressesAndLightsTheButtonAlongsideAFinger() {
+        val surface = view.inputSurface
+        val button = (surface.javaClass.getDeclaredField("customCanvas").also { it.isAccessible = true }.get(surface) as ViewGroup).getChildAt(0)
+        fun lit() = button.javaClass.getDeclaredMethod("getHighlighted").also { it.isAccessible = true }.invoke(button) as Boolean
+
+        assertTrue(surface.hold(a.id, 0, true))
+        assertTrue(state().isDown(PadState.A))
+        assertTrue(lit())
+        touch(MotionEvent.ACTION_DOWN, 1 to (800f to 240f))
+        touch(MotionEvent.ACTION_UP, 1 to (800f to 240f))
+        assertTrue(state().isDown(PadState.A))
+        assertTrue(surface.hold(a.id, 0, false))
+        assertFalse(state().isDown(PadState.A))
+        assertFalse(lit())
+        assertFalse(surface.hold("custom:missing", 0, true))
+    }
+
+    @Test fun aCancelledTouchLeavesAnOutsideHoldOnTheButton() {
+        val surface = view.inputSurface
+        assertTrue(surface.hold(a.id, 0, true))
+        touch(MotionEvent.ACTION_DOWN, 1 to (800f to 240f))
+        touch(MotionEvent.ACTION_CANCEL, 1 to (800f to 240f))
+        assertTrue(state().isDown(PadState.A))
+        assertTrue(surface.hold(a.id, 0, false))
+        assertFalse(state().isDown(PadState.A))
+    }
+
+    @Test fun releasingAllInputLetsGoOfAnOutsideHold() {
+        val surface = view.inputSurface
+        val button = (surface.javaClass.getDeclaredField("customCanvas").also { it.isAccessible = true }.get(surface) as ViewGroup).getChildAt(0)
+        fun lit() = button.javaClass.getDeclaredMethod("getHighlighted").also { it.isAccessible = true }.invoke(button) as Boolean
+
+        assertTrue(surface.hold(a.id, 0, true))
+        view.releaseAll()
+        assertFalse(state().isDown(PadState.A))
+        assertFalse(lit())
+        touch(MotionEvent.ACTION_DOWN, 1 to (800f to 240f))
+        assertTrue(state().isDown(PadState.A))
+        touch(MotionEvent.ACTION_UP, 1 to (800f to 240f))
+        assertTrue(surface.hold(a.id, 0, false))
+        assertFalse(state().isDown(PadState.A))
+    }
+
+    @Test fun aCancelledOutsideHoldDoesNotRunTheButtonsCommand() {
+        val surface = view.inputSurface
+        assertTrue(surface.hold(keyboard.id, 0, true))
+        assertTrue(surface.hold(keyboard.id, 0, false, cancelled = true))
+        assertEquals(emptyList<String>(), events)
+        assertTrue(surface.hold(keyboard.id, 0, true))
+        assertTrue(surface.hold(keyboard.id, 0, false))
+        assertEquals(listOf("KEYBOARD:ACTIVITY"), events)
     }
 
     @Test fun steamDeckStylingKeepsTheHeldButtonAndItsHitArea() {
@@ -139,7 +196,7 @@ class InputSurfaceTouchTest {
         touch(MotionEvent.ACTION_DOWN, 1 to (450f to 510f))
         assertTrue(events.isEmpty())
         touch(MotionEvent.ACTION_UP, 1 to (450f to 510f))
-        assertEquals(listOf("KEYBOARD:PRIMARY"), events)
+        assertEquals(listOf("KEYBOARD:ACTIVITY"), events)
     }
 
     @Test fun cancelledDraggedOrDisabledKeyboardShortcutDoesNotOpen() {
@@ -172,7 +229,7 @@ class InputSurfaceTouchTest {
         assertFalse(view.takesTouchAt(800f, 240f))
         touch(MotionEvent.ACTION_DOWN, 1 to (x to y))
         touch(MotionEvent.ACTION_UP, 1 to (x to y))
-        assertEquals(listOf("KEYBOARD:PRIMARY", "KEYBOARD:PRIMARY"), events)
+        assertEquals(listOf("KEYBOARD:ACTIVITY", "KEYBOARD:ACTIVITY"), events)
     }
 
     @Test fun hidingTheViewReleasesLatchedKeys() {
@@ -186,6 +243,24 @@ class InputSurfaceTouchTest {
             view.visibility = View.GONE
             assertEquals(listOf("key 42 true", "key 42 false"), events)
         } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun aDockSurfaceUsesItsOwnSecondScreenBindings() {
+        fun profile(key: Int) = InputProfile("touch", bindings = mapOf(
+            InputRole.SECONDARY to mapOf(InputControl.A to InputAction.Keys(listOf(key))),
+        ))
+        val dock = InputSurfaceView(context, bridge, listOf(a), bindingProfile = profile(42))
+        val external = InputSurfaceView(context, bridge, listOf(a))
+        measure(dock)
+        measure(external)
+        bridge.setInputProfile(profile(44))
+        for (panel in listOf(dock, external)) {
+            touch(MotionEvent.ACTION_DOWN, 1 to (800f to 240f), target = panel)
+            touch(MotionEvent.ACTION_UP, 1 to (800f to 240f), target = panel)
+        }
+        dock.releaseInputs()
+        external.releaseInputs()
+        assertEquals(listOf("key 42 true", "key 42 false", "key 44 true", "key 44 false"), events)
     }
 
     @Test fun onlyPanelsVibrateOnPress() {
@@ -300,6 +375,28 @@ class InputSurfaceTouchTest {
         assertEquals(-1, state().hatY())
         assertEquals(0, state().hatX())
         touch(MotionEvent.ACTION_UP, 1 to (490f to 170f))
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun adaptiveSticksDrawAtRestUnlessExplicitlyHidden() {
+        val legacy = InputSurfaceElement(InputControl.LS, .3f, .3f, .2f, .4f, hideWhenIdle = true)
+        fun idlePixel(e: InputSurfaceElement): Int {
+            show(e)
+            val target = element(view, e.id)
+            val bitmap = Bitmap.createBitmap(target.width, target.height, Bitmap.Config.ARGB_8888)
+            return try {
+                target.draw(Canvas(bitmap))
+                bitmap.getPixel(target.width / 2, target.height / 2)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        assertTrue(Color.alpha(idlePixel(legacy)) > 0)
+        val visible = legacy.copy(adaptiveCapture = true, hideWhenIdle = false)
+        assertTrue(Color.alpha(idlePixel(visible)) > 0)
+        assertTrue(view.takesTouchAt(10f, 300f))
+        assertEquals(0, Color.alpha(idlePixel(visible.copy(hideWhenIdle = true))))
+        assertTrue(view.takesTouchAt(10f, 300f))
     }
 
     @Test fun adaptiveSticksCaptureAroundThemAndTheLeftOneToTheEdge() {

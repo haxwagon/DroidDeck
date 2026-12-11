@@ -13,23 +13,27 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsProperties.StateDescription
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
 import com.droiddeck.launcher.R
 import com.droiddeck.launcher.SessionActivity
 import com.droiddeck.launcher.gpu.FrameGen
 import com.droiddeck.launcher.gpu.Lossless
 import com.droiddeck.launcher.input.ControllerPrefs
 import com.droiddeck.launcher.input.SecondScreenDisplay
+import com.droiddeck.launcher.input.UnfoldedLayout
 import com.droiddeck.launcher.input.SecondScreenMode
 import com.droiddeck.launcher.input.PadBridgeRoutingTest
 import com.droiddeck.launcher.session.SessionService
 import com.droiddeck.launcher.session.SessionState
 import org.junit.After
 import com.droiddeck.launcher.input.InputLibraries
+import com.droiddeck.launcher.input.InputProfile
 import com.droiddeck.launcher.input.InputRole
 import com.droiddeck.launcher.input.InputElementKind
 import com.droiddeck.launcher.input.InputSurfaceElement
-import com.droiddeck.launcher.input.InputSurfaceStyle
 import com.droiddeck.launcher.input.InputControl
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertNotNull
@@ -67,6 +71,43 @@ class SessionSecondScreenTest {
     @After fun tearDown() {
         SessionState.mode = previousMode
         SessionState.deckPad = previousDeckPad
+    }
+
+    @Test fun theLayoutPickerKeepsTheDeckOptionsAndAddsSteamController() {
+        var layout by androidx.compose.runtime.mutableStateOf(UnfoldedLayout.PROFILE_CONTROLS)
+        var percent by androidx.compose.runtime.mutableIntStateOf(0)
+        val host = MenuHost()
+        compose.setContent { DroidDeckTheme {
+            androidx.compose.foundation.layout.Column {
+                UnfoldedControlsHeightRow(percent, androidx.compose.ui.Modifier.testTag("controls-height")) { percent = it }
+                UnfoldedControlsLayoutRow(host, layout, deckPad = true) { layout = it }
+            }
+        } }
+        compose.onNodeWithTag("controls-height")
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.SetProgress) { it(4f) }
+        compose.onNodeWithTag("setting-unfolded-controls-layout").performClick()
+        compose.onNodeWithText(context.getString(R.string.unfolded_steam_controller)).performClick()
+        compose.runOnIdle {
+            assertEquals(40, percent)
+            assertEquals(UnfoldedLayout.STEAM_CONTROLLER, layout)
+        }
+        assertEquals(listOf(R.string.deck_tab_gamepad, R.string.unfolded_steam_controller, R.string.deck_tab_grips,
+            R.string.deck_tab_left, R.string.deck_tab_right, R.string.deck_tab_both, R.string.input_profile_controls_mode,
+            R.string.second_mode_keyboard_trackpad), UnfoldedLayout.entries.map { it.label })
+    }
+
+    @Test fun unavailableDeckLayoutsFallBackToProfileControlsWithoutChangingTheSavedSelection() {
+        val saved = UnfoldedLayout.STEAM_CONTROLLER
+        var selected = saved
+        val host = MenuHost()
+        compose.setContent { DroidDeckTheme {
+            UnfoldedControlsLayoutRow(host, saved, deckPad = false) { selected = it }
+        } }
+        compose.onNodeWithTag("setting-unfolded-controls-layout").performClick()
+        compose.onNodeWithText(context.getString(R.string.unfolded_steam_controller)).assertDoesNotExist()
+        compose.onNode(hasText(context.getString(R.string.input_profile_controls_mode)) and isSelected()).assertExists()
+        compose.onNodeWithText(context.getString(R.string.second_mode_keyboard_trackpad)).assertExists()
+        compose.runOnIdle { assertEquals(saved, selected) }
     }
 
     @Test fun desktopMenuOffersTheExistingTrackpadAndTerminal() = checkModes(steam = false)
@@ -214,6 +255,26 @@ class SessionSecondScreenTest {
         }
     }
 
+    @Test fun bottomScreenOffOverlayStaysAboveTheDockedMenu() {
+        val activity = Robolectric.buildActivity(SessionActivity::class.java).get()
+        val display = activity.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        val panel = SecondScreenPresentation(activity, display, {}, {}, {}, menu = {})
+        try {
+            panel.show()
+            panel.showMenu(true)
+            panel.screenOff()
+            val overlay: View = ReflectionHelpers.getField(panel, "sleepView")
+            val menu: View = ReflectionHelpers.getField(panel, "menuView")
+            val frame = overlay.parent as ViewGroup
+            assertSame(frame, menu.parent)
+            assertEquals(View.VISIBLE, overlay.visibility)
+            assertEquals(1f, overlay.alpha, 0f)
+            assertTrue(frame.indexOfChild(menu) < frame.indexOfChild(overlay))
+        } finally {
+            panel.closeControls()
+        }
+    }
+
     @Test fun terminalOpenedBeforeItWasReadyIsRetriedButOtherPanelsAreLeftAlone() {
         SessionState.mode = SessionService.MODE_STEAM
         val activity = Robolectric.buildActivity(SessionActivity::class.java).get()
@@ -237,13 +298,20 @@ class SessionSecondScreenTest {
         }
     }
 
-    @Test fun profileRefreshLeavesTerminalAndDashboardIntact() {
+    @Test fun theBottomScreenPickerListsEachFormerDashboardPage() {
+        val modes = secondScreenModes(none = false, deckPad = false, sessionPanels = true, desktop = false, steam = true)
+        assertEquals(SecondScreenMode.dashboardPanels, modes.filter { it.dashboardPanel })
+        assertEquals(modes.size, modes.distinct().size)
+        assertTrue(modes.none { it.id == "dashboard" })
+    }
+
+    @Test fun profileRefreshLeavesTerminalAndStandalonePanelsIntact() {
         val activity = Robolectric.buildActivity(SessionActivity::class.java).get()
         val display = activity.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
-        val panel = SecondScreenPresentation(activity, display, {}, {}, {}, dashboard = { androidx.compose.material3.Text("Dashboard") })
+        val panel = SecondScreenPresentation(activity, display, {}, {}, {}, panel = { { androidx.compose.material3.Text("Panel") } })
         try {
             panel.show()
-            for (mode in listOf(SecondScreenMode.TERMINAL, SecondScreenMode.DASHBOARD)) {
+            for (mode in listOf(SecondScreenMode.TERMINAL) + SecondScreenMode.dashboardPanels) {
                 panel.showMode(mode)
                 val root = panel.window!!.decorView
                 val before = descendants(root).toList()
@@ -270,10 +338,10 @@ class SessionSecondScreenTest {
             shown.value = true
             ReflectionHelpers.setField(panel, "imeSeen", true)
             val controls = descendants(panel.window!!.decorView).filterIsInstance<InputSurfaceView>().single()
-            val element = InputSurfaceElement(InputControl.A, .3f, .2f, .2f, .2f, "updated")
+            val element = InputSurfaceElement(InputControl.A, .3f, .2f, .2f, .2f, "updated", opacity = .35f)
             InputLibraries.update(activity) { library ->
                 val layout = library.activeLayout(false, InputRole.SECONDARY)!!
-                library.withLayout(layout.copy(elements = listOf(element), style = InputSurfaceStyle(opacity = 35)))
+                library.withLayout(layout.copy(elements = listOf(element)))
             }
             panel.refreshControls()
             assertSame(controls, descendants(panel.window!!.decorView).filterIsInstance<InputSurfaceView>().single())
@@ -395,7 +463,10 @@ class SessionSecondScreenTest {
 
     private fun checkQuickSelection(steam: Boolean, desktop: Boolean, direct: Boolean) {
         SessionState.mode = if (desktop) SessionService.MODE_DESKTOP else if (steam) SessionService.MODE_STEAM else SessionService.MODE_RUN
-        val original = InputLibraries.update(context) { it.chooseLayout("desktop", InputRole.SECONDARY, InputLibraries.DECK) }
+        SessionState.inputGame = null
+        val original = InputLibraries.read(context)
+        val target = if (desktop) InputProfile.GAME else InputProfile.DESKTOP
+        val expected = if (desktop) InputLibraries.DECK else InputLibraries.TRACKPAD
         val activity = Robolectric.buildActivity(SessionActivity::class.java).get()
         val display = activity.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
         val panel = SecondScreenPresentation(activity, display, {}, {}, {})
@@ -412,21 +483,18 @@ class SessionSecondScreenTest {
             }
             compose.openSection("controller-input")
             compose.onNodeWithTag("setting-input-profile").performScrollTo().performClick()
-            compose.onNodeWithText("Desktop").performScrollTo().performClick()
-            compose.onNodeWithTag("input-profile-expand").performScrollTo().performClick()
-            compose.onNodeWithTag("setting-input-part-SECONDARY").performScrollTo().performClick()
-            compose.onNodeWithText("Trackpad + keyboard").performScrollTo().performClick()
+            compose.onNodeWithText(profileLabel(context, original.profile(target))).performScrollTo().performClick()
             compose.onNode(hasContentDescription(context.getString(R.string.common_close)) and
                 SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Button)).performClick()
             compose.runOnIdle {
                 val updated = InputLibraries.read(context)
-                assertEquals("desktop", updated.selection(desktop).profile)
-                assertEquals(InputLibraries.TRACKPAD, updated.activeLayout(desktop, InputRole.SECONDARY)?.id)
+                assertEquals(target, updated.selection(desktop).profile)
+                assertEquals(expected, updated.activeLayout(desktop, InputRole.SECONDARY)?.id)
                 assertEquals(original.selection(!desktop), updated.selection(!desktop))
                 assertEquals(original.profiles, updated.profiles)
                 val controls = descendants(panel.window!!.decorView).filterIsInstance<InputSurfaceView>().single()
                 val pads = descendants(controls).mapNotNull { it.tag as? InputSurfaceElement }.filter { it.kind == InputElementKind.TRACKPAD }.toList()
-                assertEquals(1, pads.size)
+                assertEquals(if (desktop) 2 else 1, pads.size)
             }
         } finally { panel.closeControls() }
     }
